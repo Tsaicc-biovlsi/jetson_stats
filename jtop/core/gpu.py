@@ -16,6 +16,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 import os
+import time
 # Logging
 import logging
 from typing import Any, Callable, Dict, Optional, TypeVar
@@ -47,6 +48,8 @@ DEFAULT_FREQUENCY = 0
 DEFAULT_LOAD = 0.0
 NVML_GOVERNOR = 'nvml'
 NVIDIA_PREFIX = "NVIDIA "
+# Seconds between NVML re-probes while no GPU has been found (issue #950)
+NVML_RETRY_INTERVAL = 5.0
 
 # Detect & read Thor GPU devfreq (GPC)
 THOR_GPC = "/sys/class/devfreq/gpu-gpc-0"
@@ -535,6 +538,10 @@ class GPUService(object):
         # When True, get_status() keeps re-probing sysfs to recover from an
         # early-boot fallback to NVML (see _initialize_gpu_method).
         self._sysfs_retry = False
+        # When True, get_status() keeps re-probing NVML: on JetPack 7 the
+        # service can start before NVML/the NVIDIA devices are ready (#950).
+        self._nvml_retry = False
+        self._nvml_last_probe = 0.0
         self._use_nvml = self._initialize_gpu_method()
 
         if not self._use_nvml and not self._gpu_list:
@@ -564,7 +571,8 @@ class GPUService(object):
             logger.warning("No sysfs iGPU detected yet; will keep probing sysfs (NVML used meanwhile)")
 
         # Fall back to NVML on JetPack 7.0+ (Thor, or boards without a sysfs iGPU)
-        if check_jetpack_version() and NVML_AVAILABLE:
+        nvml_candidate = check_jetpack_version() and NVML_AVAILABLE
+        if nvml_candidate:
             if self._try_nvml_init():
                 return True
             logger.info("NVML initialization failed, falling back to traditional method")
@@ -574,11 +582,20 @@ class GPUService(object):
         # Last resort: traditional sysfs (covers any board not handled above)
         if not self._gpu_list:
             self._initialize_traditional_gpus()
+        # NVML was the right backend but was not ready yet (early boot: the
+        # service started before /dev/nvidia* and NVML were usable). Thor has
+        # no sysfs fallback (find_igpu() finds nothing under gpu-gpc-0), so
+        # without a retry the GPU would stay "not detected" until a restart.
+        if nvml_candidate and not self._gpu_list:
+            self._nvml_retry = True
+            self._nvml_last_probe = time.monotonic()
+            logger.warning("No GPU detected yet; will keep probing NVML")
         return False
 
-    def _try_nvml_init(self):
+    def _try_nvml_init(self, quiet=False):
         """Try to initialize NVML and check for devices"""
-        logger.info("Jetpack 7.0+ detected with NVML available, checking device support...")
+        log = logger.debug if quiet else logger.info
+        log("Jetpack 7.0+ detected with NVML available, checking device support...")
         try:
             import pynvml
             pynvml.nvmlInit()
@@ -586,7 +603,7 @@ class GPUService(object):
             pynvml.nvmlShutdown()
 
             if device_count == 0:
-                logger.info("NVML detected 0 devices")
+                log("NVML detected 0 devices")
                 return False
 
             logger.info(f"NVML detected {device_count} device(s), using NVML for monitoring")
@@ -594,8 +611,22 @@ class GPUService(object):
             self._gpu_list = {}  # Will be populated dynamically by NVML
             return True
         except Exception as e:
-            logger.warning(f"NVML check failed: {e}")
+            (logger.debug if quiet else logger.warning)(f"NVML check failed: {e}")
             return False
+
+    def _retry_nvml(self):
+        """Re-probe NVML (rate limited) while no GPU backend is available."""
+        if not self._nvml_retry or self._use_nvml or self._gpu_list:
+            self._nvml_retry = False
+            return
+        now = time.monotonic()
+        if now - self._nvml_last_probe < NVML_RETRY_INTERVAL:
+            return
+        self._nvml_last_probe = now
+        if self._try_nvml_init(quiet=True):
+            self._use_nvml = True
+            self._nvml_retry = False
+            logger.info("NVML now available; switching to NVML GPU monitoring")
 
     def _probe_sysfs_igpu(self):
         """Detect integrated GPU via sysfs (devfreq). Returns a dict (empty if none)."""
@@ -689,6 +720,9 @@ class GPUService(object):
                     self._use_nvml = False
                     self._sysfs_retry = False
                     logger.info("sysfs iGPU now available; switching from NVML to sysfs GPU monitoring")
+        # Recover from an early-boot NVML failure (issue #950)
+        if self._nvml_retry:
+            self._retry_nvml()
 
         if self._use_nvml:
             # Use NVML for Jetpack 7.0+
