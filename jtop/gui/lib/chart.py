@@ -261,14 +261,19 @@ class Chart(object):
                     size = top - low
                     if (goal > 0 and size < 1) or (goal == 0 and size != 0):
                         continue
-                    # Two tops inside the same cell would need three colors
-                    if low % 8 and top % 8 and low // 8 == top // 8:
+                    # Two tops inside the same cell would need three colors.
+                    # A zero-height segment (top == low) adds no boundary.
+                    if top != low and low % 8 and top % 8 and low // 8 == top // 8:
                         continue
                     new_cost = cost + abs(size - goal)
                     if top not in following or new_cost < following[top][0]:
                         following[top] = (new_cost, path + (top,))
             best = following
             previous = target
+        if not best:
+            # No fit within one row of the targets (thin series crowded together,
+            # or a chart too short for all of them): plain rounding, as for unstacked values
+            return tuple(max(1, int(round(x))) if x > 0 else 0 for x in targets)
         # Add the error on the total height (outermost top)
         _, path = min(best.values(), key=lambda item: item[0] + abs(item[1][-1] - targets[0]))
         return path[::-1]
